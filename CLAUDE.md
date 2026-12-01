@@ -73,6 +73,23 @@ make test-loadable-watch
 - `tests/test-partition-keys.py` - Partition key tests
 - `tests/conftest.py` - pytest fixtures (loads extension from `dist/vec0`)
 
+### Fuzzing
+
+`tests/fuzz/` holds 12 libFuzzer targets, built with ASan and UBSan (`make -C tests/fuzz all`). `.github/workflows/fuzz.yaml` runs them:
+
+- **On push to `main` and on manual dispatch:** 60 seconds per target on Linux and macOS. Linux is the required job and the only one with leak detection; macOS and Windows are best-effort (`continue-on-error`). The Windows job builds the targets but does no fuzzing: every executable exits within about 35 ms, the step prints "Warning: <name> found an issue or failed" and the job passes (seen in the logs of 29 Nov 2026 and earlier; cause not investigated).
+- **Nightly (schedule):** Linux only, 5 minutes per target.
+
+Why the nightly run is set up this way (decided 1 Dec 2026):
+
+- Between pushes nothing in a nightly run changes except the fuzzer's random seed: the code is the same, SQLite is pinned in `scripts/vendor.sh` and the compiler is LLVM 18. As first ported from upstream, the nightly run was 60 seconds per target starting from the tracked seeds (only `numpy` and `vec0-create` have any), so it re-covered the same shallow paths each night and found nothing from August to November 2026.
+- So the Linux job now keeps the corpus it builds in `fuzz-corpus/<target>` and carries it between runs with `actions/cache` (restore the newest `fuzz-corpus-linux-*` entry, save under a new key per run, since a cache entry cannot be overwritten). libFuzzer is given that directory first and the tracked seeds second: it reads both and writes new inputs to the first. Push runs use and add to the same corpus. After fuzzing, each corpus is minimised with `-merge=1` so it does not grow without bound, except for a target that failed in that run: a merge leaves out inputs that crash, and when a code change makes a saved input crash, that input has to stay so the target keeps failing every run until the bug is fixed. With the corpus carried over, coverage builds up from night to night, and the longer nightly duration goes into new paths.
+- macOS and Windows are skipped on the schedule. On 5 of the 15 nights from 16 to 30 November 2026 GitHub had no macOS arm64 runner free, cancelled the queued `fuzz-macos` job after 15 minutes ("The job was not acquired by Runner of type hosted even after multiple attempts") and so failed the run and sent a failure email, although no target had found anything. `continue-on-error` does not help: it covers a job that fails, not one that is cancelled. The cost: macOS is the only arm64 job (`ubuntu-22.04` is x86_64), so the long, corpus-driven fuzzing runs on x86 only and arm64 gets the 60-second push runs alone. If that matters, add a Linux arm64 job with its own corpus cache key.
+- Two runs that overlap (a push during the hour-long nightly run) each save their own corpus, and the next run restores whichever was saved last, so the other's new inputs are lost. That is wasted work, not a fault. A `concurrency` group is not the fix: it cancels queued runs, and a cancelled run sends the same failure email.
+- GitHub removes a cache entry that has not been read for 7 days, so if scheduled runs stop for longer than that (GitHub disables schedules after 60 days without repository activity) the corpus starts again from the seeds. Nothing breaks.
+
+When a fuzz run fails, check which job and step failed before assuming a crash: a crash, ASan report or leak fails the "Run fuzz targets" step and uploads a `fuzz-crashes-*` artifact. A UBSan finding does not: the targets are built without `-fno-sanitize-recover`, so UBSan prints a "runtime error" line and the fuzzer carries on and exits 0. Search the log for "runtime error" to find those.
+
 ### Code Quality
 
 - `make format` - Format C code with clang-format and Python with black

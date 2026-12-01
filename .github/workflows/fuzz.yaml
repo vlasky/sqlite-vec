@@ -3,7 +3,10 @@ on:
   push:
     branches: [main]
   schedule:
-    # Nightly at 2am UTC for longer fuzzing sessions
+    # Nightly, Linux only: 5 minutes per target (a push gets 60 seconds),
+    # starting from the corpus the previous runs built up. The code is the
+    # same as at the last push, so the accumulated corpus and the longer run
+    # are what make a nightly run worth having. See "Fuzzing" in CLAUDE.md.
     - cron: "0 2 * * *"
   workflow_dispatch:
     inputs:
@@ -28,9 +31,19 @@ jobs:
         run: make sqlite-vec.h
       - name: Build fuzz targets
         run: make -C tests/fuzz all FUZZ_CC=$FUZZ_CC FUZZ_LDFLAGS=
+      # The corpus each run builds up is kept in fuzz-corpus/, apart from the
+      # tracked seeds in tests/fuzz/corpus/, and carried from run to run. A
+      # cache entry cannot be overwritten, so every run saves under its own
+      # key and restores the newest one.
+      - name: Restore the accumulated corpus
+        uses: actions/cache/restore@v6
+        with:
+          path: fuzz-corpus
+          key: fuzz-corpus-linux-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: fuzz-corpus-linux-
       - name: Run fuzz targets
         run: |
-          DURATION=${{ github.event.inputs.duration || '60' }}
+          DURATION=${{ github.event.inputs.duration || (github.event_name == 'schedule' && '300') || '60' }}
           EXIT_CODE=0
           for target in tests/fuzz/targets/*; do
             [ -f "$target" ] && [ -x "$target" ] || continue
@@ -38,17 +51,56 @@ jobs:
             echo "::group::Fuzzing $name ($DURATION seconds)"
             corpus="tests/fuzz/corpus/${name//_/-}"
             mkdir -p "$corpus"
+            # libFuzzer reads every directory it is given and writes the
+            # inputs it finds to the first one.
+            live="fuzz-corpus/$name"
+            mkdir -p "$live"
             dict="tests/fuzz/${name//_/-}.dict"
             dict_flag=""
             [ -f "$dict" ] && dict_flag="-dict=$dict"
             if ! ASAN_OPTIONS=detect_leaks=1 "$target" $dict_flag \
-              -max_total_time="$DURATION" "$corpus" 2>&1; then
+              -max_total_time="$DURATION" "$live" "$corpus" 2>&1; then
               echo "::error::Fuzz target $name found a crash!"
+              echo "$name" >> fuzz-failed.txt
               EXIT_CODE=1
             fi
             echo "::endgroup::"
           done
           exit $EXIT_CODE
+      - name: Minimise the accumulated corpus
+        if: success() || failure()
+        run: |
+          # Keep only the inputs that add coverage, so the corpus does not
+          # grow with every run and take longer and longer to load.
+          for target in tests/fuzz/targets/*; do
+            [ -f "$target" ] && [ -x "$target" ] || continue
+            name=$(basename "$target")
+            live="fuzz-corpus/$name"
+            [ -d "$live" ] || continue
+            # A merge leaves out any input that crashes. When a code change
+            # makes a saved input crash, that input is the reproducer: keep
+            # the corpus as it is, so the target fails again on the next run
+            # and keeps failing until the bug is fixed.
+            if grep -qxF "$name" fuzz-failed.txt 2>/dev/null; then
+              echo "$name: failed in this run, corpus kept as it is"
+              continue
+            fi
+            min="fuzz-corpus-min/$name"
+            mkdir -p "$min"
+            if "$target" -merge=1 "$min" "$live" >/dev/null 2>&1; then
+              echo "$name: $(find "$live" -type f | wc -l) -> $(find "$min" -type f | wc -l) inputs"
+              rm -rf "$live"
+              mv "$min" "$live"
+            else
+              echo "::warning::Could not minimise the corpus of $name, keeping it as it is"
+            fi
+          done
+      - name: Save the accumulated corpus
+        if: success() || failure()
+        uses: actions/cache/save@v6
+        with:
+          path: fuzz-corpus
+          key: fuzz-corpus-linux-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Upload crash artifacts
         if: failure()
         uses: actions/upload-artifact@v4
@@ -60,6 +112,10 @@ jobs:
             timeout-*
 
   fuzz-macos:
+    # Not on the nightly schedule: when GitHub has no macOS arm64 runner free
+    # it cancels the queued job after 15 minutes, and a cancelled job fails
+    # the run (continue-on-error only covers a job that fails).
+    if: github.event_name != 'schedule'
     runs-on: macos-15
     # Best-effort: Homebrew LLVM 18 runtime dylibs pull in
     # __ZnwmSt19__type_descriptor_t (typed allocation ABI) which
@@ -114,6 +170,9 @@ jobs:
   fuzz-windows:
     # Best-effort: libFuzzer works on Windows via LLVM but ASAN/UBSAN
     # support is less reliable. Leak detection is not available.
+    # Not on the nightly schedule, which exists for the Linux job's
+    # accumulated corpus.
+    if: github.event_name != 'schedule'
     runs-on: windows-2022
     continue-on-error: true
     steps:
