@@ -2131,7 +2131,20 @@ static void vec_add(sqlite3_context *context, int argc, sqlite3_value **argv) {
     }
     memset(out, 0, outSize);
     for (size_t i = 0; i < dimensions; i++) {
-      out[i] = ((f32 *)a)[i] + ((f32 *)b)[i];
+      f32 x = ((f32 *)a)[i], y = ((f32 *)b)[i];
+      out[i] = x + y;
+      // The inputs are finite (vector parsing rejects NaN and Inf), so a
+      // non-finite element means the add overflowed float32.
+      if (!isfinite(out[i])) {
+        char *zErr =
+            sqlite3_mprintf("vec_add: element %lld overflows float32 (%g + %g)",
+                            (sqlite3_int64)i, (double)x, (double)y);
+        sqlite3_result_error(context, zErr ? zErr : "vec_add: float32 overflow",
+                             -1);
+        sqlite3_free(zErr);
+        sqlite3_free(out);
+        goto finish;
+      }
     }
     sqlite3_result_blob(context, out, outSize, sqlite3_free);
     sqlite3_result_subtype(context, SQLITE_VEC_ELEMENT_TYPE_FLOAT32);
@@ -2146,7 +2159,19 @@ static void vec_add(sqlite3_context *context, int argc, sqlite3_value **argv) {
     }
     memset(out, 0, outSize);
     for (size_t i = 0; i < dimensions; i++) {
-      out[i] = ((i8 *)a)[i] + ((i8 *)b)[i];
+      int x = ((i8 *)a)[i], y = ((i8 *)b)[i];
+      int r = x + y;
+      if (r < INT8_MIN || r > INT8_MAX) {
+        char *zErr = sqlite3_mprintf(
+            "vec_add: element %lld overflows int8 (%d + %d = %d)",
+            (sqlite3_int64)i, x, y, r);
+        sqlite3_result_error(context, zErr ? zErr : "vec_add: int8 overflow",
+                             -1);
+        sqlite3_free(zErr);
+        sqlite3_free(out);
+        goto finish;
+      }
+      out[i] = (i8)r;
     }
     sqlite3_result_blob(context, out, outSize, sqlite3_free);
     sqlite3_result_subtype(context, SQLITE_VEC_ELEMENT_TYPE_INT8);
@@ -2189,7 +2214,20 @@ static void vec_sub(sqlite3_context *context, int argc, sqlite3_value **argv) {
     }
     memset(out, 0, outSize);
     for (size_t i = 0; i < dimensions; i++) {
-      out[i] = ((f32 *)a)[i] - ((f32 *)b)[i];
+      f32 x = ((f32 *)a)[i], y = ((f32 *)b)[i];
+      out[i] = x - y;
+      // The inputs are finite (vector parsing rejects NaN and Inf), so a
+      // non-finite element means the sub overflowed float32.
+      if (!isfinite(out[i])) {
+        char *zErr =
+            sqlite3_mprintf("vec_sub: element %lld overflows float32 (%g - %g)",
+                            (sqlite3_int64)i, (double)x, (double)y);
+        sqlite3_result_error(context, zErr ? zErr : "vec_sub: float32 overflow",
+                             -1);
+        sqlite3_free(zErr);
+        sqlite3_free(out);
+        goto finish;
+      }
     }
     sqlite3_result_blob(context, out, outSize, sqlite3_free);
     sqlite3_result_subtype(context, SQLITE_VEC_ELEMENT_TYPE_FLOAT32);
@@ -2204,7 +2242,19 @@ static void vec_sub(sqlite3_context *context, int argc, sqlite3_value **argv) {
     }
     memset(out, 0, outSize);
     for (size_t i = 0; i < dimensions; i++) {
-      out[i] = ((i8 *)a)[i] - ((i8 *)b)[i];
+      int x = ((i8 *)a)[i], y = ((i8 *)b)[i];
+      int r = x - y;
+      if (r < INT8_MIN || r > INT8_MAX) {
+        char *zErr = sqlite3_mprintf(
+            "vec_sub: element %lld overflows int8 (%d - %d = %d)",
+            (sqlite3_int64)i, x, y, r);
+        sqlite3_result_error(context, zErr ? zErr : "vec_sub: int8 overflow",
+                             -1);
+        sqlite3_free(zErr);
+        sqlite3_free(out);
+        goto finish;
+      }
+      out[i] = (i8)r;
     }
     sqlite3_result_blob(context, out, outSize, sqlite3_free);
     sqlite3_result_subtype(context, SQLITE_VEC_ELEMENT_TYPE_INT8);

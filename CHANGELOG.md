@@ -2,6 +2,16 @@
 
 All notable changes to this community fork will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+
+- **`vec_add()` and `vec_sub()` raise an error on overflow** (upstream [#363](https://github.com/asg017/sqlite-vec/issues/363), after upstream PR [#366](https://github.com/asg017/sqlite-vec/pull/366) by shenxi200-eng, extended to `vec_sub()`) - an `int8` result outside -128 to 127 used to wrap (`127 + 1` gave `-128`), and a `float32` result past the largest finite value came back as infinity, a value every other vector input rejects. Both now fail with an error naming the element, for example `vec_add: element 1 overflows int8 (127 + 1 = 128)`. A `float32` result that rounds to the largest finite value is still returned
+
+### Documentation
+
+- **The metadata column example runs as written** (ports upstream PR [#369](https://github.com/asg017/sqlite-vec/pull/369) by definitelynotguru) - it used `match '[...]'` and had no rows; it now inserts three two-dimensional movies and shows the filter skipping the nearest one
+
 ## [0.2.9-alpha] - 2026-11-09
 
 Fixes for open upstream bug reports, checked against this fork and found to apply, plus three open upstream PRs ported as they stand.

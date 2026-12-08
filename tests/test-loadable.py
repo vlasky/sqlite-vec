@@ -952,6 +952,71 @@ def test_vec_sub():
         vec_sub(_int8([2]), _f32([1]), a="vec_int8(?)")
 
 
+@pytest.mark.parametrize("fn,op", [("vec_add", "+"), ("vec_sub", "-")])
+@pytest.mark.parametrize("position", [0, 1, 2])
+@pytest.mark.parametrize("input_format", ["json", "blob"])
+def test_vec_add_sub_int8_overflow(fn, op, position, input_format):
+    # 127 + 1, -128 + -1, -128 - 1, 127 - -1 and 0 - -128 leave int8
+    cases = (
+        [(127, 1), (-128, -1)] if fn == "vec_add" else [(-128, 1), (127, -1), (0, -128)]
+    )
+    for left, right in cases:
+        a, b = [0, 0, 0], [0, 0, 0]
+        a[position], b[position] = left, right
+        encode = json.dumps if input_format == "json" else _int8
+        with _raises(
+            f"{fn}: element {position} overflows int8 ({left} {op} {right} = "
+            f"{left + right if op == '+' else left - right})"
+        ):
+            db.execute(
+                f"select {fn}(vec_int8(?), vec_int8(?))", (encode(a), encode(b))
+            ).fetchone()
+    # the connection is still usable
+    assert db.execute(f"select vec_to_json({fn}('[1]', '[2]'))").fetchone()[0] in (
+        "[3.000000]",
+        "[-1.000000]",
+    )
+
+
+@pytest.mark.parametrize("fn,op", [("vec_add", "+"), ("vec_sub", "-")])
+@pytest.mark.parametrize("position", [0, 1, 2])
+@pytest.mark.parametrize("sign", [1, -1])
+def test_vec_add_sub_float32_overflow(fn, op, position, sign):
+    a, b = [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]
+    a[position] = sign * 3e38
+    b[position] = sign * 3e38 if fn == "vec_add" else -sign * 3e38
+    with _raises(f"{fn}: element {position} overflows float32"):
+        db.execute(f"select {fn}(?, ?)", (_f32(a), _f32(b))).fetchone()
+
+
+def test_vec_add_sub_boundaries():
+    def int8_result(fn, a, b):
+        return db.execute(
+            f"select vec_type({fn}(vec_int8(?), vec_int8(?))), "
+            f"vec_to_json({fn}(vec_int8(?), vec_int8(?)))",
+            (_int8(a), _int8(b), _int8(a), _int8(b)),
+        ).fetchone()
+
+    assert tuple(int8_result("vec_add", [-127, 126], [-1, 1])) == ("int8", "[-128,127]")
+    assert tuple(int8_result("vec_sub", [-1, 126, 0], [127, -1, 127])) == (
+        "int8",
+        "[-128,127,-127]",
+    )
+
+    # a sum that rounds to FLT_MAX is finite, so it is kept
+    max_float = float.fromhex("0x1.fffffep+127")
+    a = _f32([max_float, max_float, 1e-30, -2.0])
+    b = _f32([2**102, -max_float, 1e-30, 2.0])
+    row = db.execute(
+        "select vec_type(vec_add(?, ?)), vec_add(?, ?)", (a, b, a, b)
+    ).fetchone()
+    assert row[0] == "float32"
+    assert row[1] == _f32([max_float, 0, 2e-30, 0])
+    assert db.execute(
+        "select vec_sub(?, ?)", (_f32([-max_float]), _f32([2**102]))
+    ).fetchone()[0] == _f32([-max_float])
+
+
 def test_vec_to_json():
     vec_to_json = lambda *args, input="?": db.execute(
         f"select vec_to_json({input})", args

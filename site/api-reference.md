@@ -162,6 +162,11 @@ must be of the same type and same length. Only `float32` and `int8` vectors are 
 
 An error is raised if either `a` or `b` are invalid, or if they are not the same type or same length.
 
+An error is also raised if any element of the sum does not fit the vector's type: an `int8` result
+outside -128 to 127, or a `float32` result too large to represent (the sum of two finite values
+that overflows to infinity). Earlier versions returned wrapped `int8` values and infinite `float32`
+values instead.
+
 See also [`vec_sub()`](#vec_sub).
 
 
@@ -203,6 +208,11 @@ Subtracts every element in vector `a` with vector `b`, returning a new vector `c
 must be of the same type and same length. Only `float32` and `int8` vectors are supported.
 
 An error is raised if either `a` or `b` are invalid, or if they are not the same type or same length.
+
+An error is also raised if any element of the difference does not fit the vector's type: an `int8` result
+outside -128 to 127, or a `float32` result too large to represent (the difference of two finite values
+that overflows to infinity). Earlier versions returned wrapped `int8` values and infinite `float32`
+values instead.
 
 See also [`vec_add()`](#vec_add).
 
