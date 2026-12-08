@@ -3313,14 +3313,41 @@ def test_vec0_raw_blob_takes_column_type():
         db.execute("insert into t_raw(rowid, a, b, n) values (2, ?, ?, 0)", [bytes([1, 2, 3]), bytes([0, 0])])
     with _raises("Inserted vector for the \"a\" column is expected to be of type int8, but a float32 vector was provided."):
         db.execute("insert into t_raw(rowid, a, b, n) values (2, ?, ?, 0)", [bytes(8), bytes([0, 0])])
-    # UPDATE ... FROM cannot flag the vector columns as unchanged, so their
-    # stored blobs come back as plain blobs and must round-trip
+    # assigning a vector column to itself hands back its stored blob without a
+    # subtype, which must round-trip; UPDATE ... FROM leaves the vectors alone
+    db.execute("update t_raw set a = a, b = b where rowid = 1")
     db.execute("create table ids(id integer primary key)")
     db.execute("insert into ids values (1)")
     db.execute("update t_raw set n = 1 from ids where t_raw.rowid = ids.id")
     assert execute_all(db, "select vec_to_json(a) as a, vec_to_json(b) as b, n from t_raw") == [
         {"a": "[1,2,-1,-128]", "b": "[1,0,1,0,0,0,0,0,0,0,0,0,0,0,0,1]", "n": 1}
     ]
+
+
+def test_vec0_raw_float32_blob_rejects_nan_and_inf():
+    # a raw blob for a float column goes through the usual parser, so NaN and
+    # Inf are rejected on INSERT, UPDATE and KNN as they are in JSON input
+    db.execute("create virtual table t_rawf using vec0(e float[2])")
+    db.execute("create table src_rawf(id integer primary key, v blob)")
+    db.execute("insert into src_rawf values (1, ?)", [_f32([5, 6])])
+    inf, nan = _f32([float("inf"), 0]), _f32([0, float("nan")])
+    with _raises('Inserted vector for the "e" column is invalid: invalid float32 vector: element 0 is Inf'):
+        db.execute("insert into t_rawf(rowid, e) values (1, ?)", [inf])
+    with _raises('Inserted vector for the "e" column is invalid: invalid float32 vector: element 1 is NaN'):
+        db.execute("insert into t_rawf(rowid, e) values (1, ?)", [nan])
+    db.execute("insert into t_rawf(rowid, e) values (1, ?)", [_f32([1, 2])])
+    with _raises('Updated vector for the "e" column is invalid: invalid float32 vector: element 1 is NaN'):
+        db.execute("update t_rawf set e = ? where rowid = 1", [nan])
+    with _raises('Query vector on the "e" column is invalid: invalid float32 vector: element 0 is Inf'):
+        db.execute("select rowid from t_rawf where e match ? and k = 1", [inf])
+    assert execute_all(db, "select rowid, distance from t_rawf where e match ? and k = 1", [_f32([1, 2])]) == [
+        {"rowid": 1, "distance": 0.0}
+    ]
+    # a plain blob from another table is read as float32, and a float column's
+    # stored blob, handed back by SET e = e, is parsed and accepted
+    db.execute("update t_rawf set e = src_rawf.v from src_rawf where t_rawf.rowid = src_rawf.id")
+    db.execute("update t_rawf set e = e where rowid = 1")
+    assert execute_all(db, "select vec_to_json(e) as e from t_rawf") == [{"e": "[5.000000,6.000000]"}]
 
 
 def test_vec0_boolean_full_range():

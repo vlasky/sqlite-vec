@@ -2136,9 +2136,9 @@ static void vec_add(sqlite3_context *context, int argc, sqlite3_value **argv) {
       // The inputs are finite (vector parsing rejects NaN and Inf), so a
       // non-finite element means the add overflowed float32.
       if (!isfinite(out[i])) {
-        char *zErr =
-            sqlite3_mprintf("vec_add: element %lld overflows float32 (%g + %g)",
-                            (sqlite3_int64)i, (double)x, (double)y);
+        char *zErr = sqlite3_mprintf(
+            "vec_add: element %lld overflows float32 (%.9g + %.9g)",
+            (sqlite3_int64)i, (double)x, (double)y);
         sqlite3_result_error(context, zErr ? zErr : "vec_add: float32 overflow",
                              -1);
         sqlite3_free(zErr);
@@ -2219,9 +2219,9 @@ static void vec_sub(sqlite3_context *context, int argc, sqlite3_value **argv) {
       // The inputs are finite (vector parsing rejects NaN and Inf), so a
       // non-finite element means the sub overflowed float32.
       if (!isfinite(out[i])) {
-        char *zErr =
-            sqlite3_mprintf("vec_sub: element %lld overflows float32 (%g - %g)",
-                            (sqlite3_int64)i, (double)x, (double)y);
+        char *zErr = sqlite3_mprintf(
+            "vec_sub: element %lld overflows float32 (%.9g - %.9g)",
+            (sqlite3_int64)i, (double)x, (double)y);
         sqlite3_result_error(context, zErr ? zErr : "vec_sub: float32 overflow",
                              -1);
         sqlite3_free(zErr);
@@ -10534,17 +10534,20 @@ int vec0Update_Delete(sqlite3_vtab *pVTab, sqlite3_value *idValue);
 // Reads a vector column's new value. A BLOB with no vector subtype whose size
 // is exactly the column's is the column's own kind of vector: the raw bytes of
 // an int8 or bit vector, which vector_from_value() would read as float32
-// (upstream asg017/sqlite-vec#361), or the stored blob SQLite hands back for a
-// column an UPDATE leaves alone when it cannot flag it as unchanged, as in
-// UPDATE ... FROM. Also used for KNN query vectors. Anything else is parsed as
-// usual.
+// (upstream asg017/sqlite-vec#361), or the stored blob SQLite hands back when
+// an UPDATE assigns a vector column to itself (SET a = a), which carries no
+// subtype. Also used for KNN query vectors. Anything else is parsed as
+// usual. A float32 column's blob is always parsed: vector_from_value() already
+// reads an untyped blob as float32, and it rejects NaN and Inf elements, which
+// taking the bytes as they are would let in.
 static int vec0_column_vector_from_value(vec0_vtab *p, int vector_idx,
                                          sqlite3_value *value, void **vector,
                                          size_t *dimensions,
                                          enum VectorElementType *elementType,
                                          vector_cleanup *cleanup, char **pzError) {
   struct VectorColumnDefinition *column = &p->vector_columns[vector_idx];
-  if (sqlite3_value_type(value) == SQLITE_BLOB && sqlite3_value_subtype(value) == 0 &&
+  if (column->element_type != SQLITE_VEC_ELEMENT_TYPE_FLOAT32 &&
+      sqlite3_value_type(value) == SQLITE_BLOB && sqlite3_value_subtype(value) == 0 &&
       (size_t)sqlite3_value_bytes(value) == vector_column_byte_size(*column)) {
     *vector = (void *)sqlite3_value_blob(value);
     *dimensions = column->dimensions;
