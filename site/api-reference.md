@@ -569,13 +569,30 @@ select vec_quantize_binary(vec_bit(X'FF'));
 
 ```
 
-### `vec_quantize_i8(vector, [start], [end])` {#vec_quantize_i8}
+### `vec_quantize_int8(vector, mode)` {#vec_quantize_int8}
 
-x
+Quantize a float32 vector into an int8 vector. The only supported mode is `'unit'`, for vectors whose
+elements lie in the range -1 to 1, such as normalized embeddings: -1 maps to -128, 1 maps to 127, and each
+element is rounded to the nearest of the 256 evenly spaced steps between them. Elements outside -1 to 1 are
+clamped to -128 or 127.
+
+Returns an error if `vector` is invalid, or if `mode` is not `'unit'` (in any letter case). `vector` is
+read as float32: an int8 or bit vector is not converted, its bytes are read as float32 values.
+
+Versions up to 0.2.9-alpha truncated toward zero instead of rounding, so about half of all elements came
+out one step closer to zero than the nearest step (1.0 gave 126). Re-quantize stored vectors if they will be
+compared with vectors quantized by a newer version.
+
 
 ```sql
-select 'todo';
--- 'todo'
+select vec_to_json(vec_quantize_int8('[-1, -0.5, 0, 0.5, 1]', 'unit'));
+-- '[-128,-64,0,63,127]'
+
+select vec_to_json(vec_quantize_int8('[0.2, 0.3, 2.0, -7]', 'unit'));
+-- '[25,38,127,-128]'
+
+select vec_quantize_int8('[1, 2, 3]', 'other');
+-- ❌ 2nd argument to vec_quantize_int8() must be 'unit'.
 
 
 ```

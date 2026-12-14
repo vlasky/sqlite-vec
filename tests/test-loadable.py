@@ -384,16 +384,102 @@ def test_vec_f32():
         vec_f32("1]")
     # TODO mas tests
 
-    # TODO different error message
-    with _raises("zero-length vectors are not supported."):
+    with _raises("JSON array parsing error: missing closing ']'"):
         vec_f32("[")
-
     with _raises("zero-length vectors are not supported."):
         vec_f32("[]")
-    # with _raises("zero-length vectors are not supported."):
-    #    vec_f32("[1.2")
+    with _raises("zero-length vectors are not supported."):
+        vec_f32("[ ]")
 
-    # vec_f32("[]")
+
+@pytest.mark.parametrize("fn", ["vec_f32", "vec_int8"])
+@pytest.mark.parametrize(
+    "text,message",
+    [
+        ("[1,,2]", "JSON parsing error"),
+        ("[,1]", "JSON parsing error"),
+        ("[1,2,]", "JSON parsing error"),
+        ("[1, ]", "JSON parsing error"),
+        ("[1 2]", "JSON array parsing error: expected ',' or ']' after element 0"),
+        ("[1, 2 3]", "JSON array parsing error: expected ',' or ']' after element 1"),
+        ("[1x]", "JSON array parsing error: expected ',' or ']' after element 0"),
+        ("[", "JSON array parsing error: missing closing ']'"),
+        ("[1", "JSON array parsing error: missing closing ']'"),
+        ("[1,2", "JSON array parsing error: missing closing ']'"),
+        ("[1,", "JSON array parsing error: missing closing ']'"),
+        ("[1,2]]", "JSON array parsing error: unexpected characters after ']'"),
+        ("[1,2,3]garbage", "JSON array parsing error: unexpected characters after ']'"),
+        ("[1] [2]", "JSON array parsing error: unexpected characters after ']'"),
+    ],
+)
+def test_json_vector_malformed(fn, text, message):
+    # https://github.com/asg017/sqlite-vec/pull/384: these used to parse as the
+    # numbers they contain
+    with _raises(message):
+        db.execute(f"select {fn}(?)", [text]).fetchone()
+
+
+@pytest.mark.parametrize("fn", ["vec_f32", "vec_int8"])
+def test_json_vector_whitespace(fn):
+    # JSON whitespace is allowed around the brackets, elements and commas
+    # a NUL ends the input, as it does for SQLite's JSON functions, so text
+    # bound with its terminator counted still parses
+    for text in [
+        " [1, 2] ",
+        "[1,2]\n",
+        "\t[\t1 ,\n2\r]\t",
+        "[ 1,2 ]",
+        "[1,2]\x00",
+        "[1,2] \x00x",
+    ]:
+        assert db.execute(f"select vec_to_json({fn}(?))", [text]).fetchone()[0] in (
+            "[1.000000,2.000000]",
+            "[1,2]",
+        )
+
+
+@pytest.mark.parametrize(
+    "text,position", [("[0.5, 1]", 0), ("[1, 1E2]", 1), ("[5.]", 0), ("[1, 2e1]", 1)]
+)
+def test_json_int8_not_an_integer(text, position):
+    with _raises(f"JSON parsing error: element {position} is not an integer"):
+        db.execute("select vec_int8(?)", [text]).fetchone()
+
+
+def test_vec_each_json_error_message():
+    # vec_each reports the parser's error instead of a bare "SQL logic error"
+    with _raises("JSON array parsing error: expected ',' or ']' after element 0"):
+        db.execute("select * from vec_each('[1 2 3]')").fetchall()
+    assert db.execute("select count(*) from vec_each('[1, 2, 3]')").fetchone()[0] == 3
+
+
+def test_vec0_json_vector_malformed():
+    # vec0 INSERT, UPDATE and KNN read JSON vectors through the same parsers
+    db.execute("create virtual table t_json using vec0(f float[2], i int8[2])")
+    with _raises(
+        'Inserted vector for the "f" column is invalid: JSON array parsing error: expected'
+    ):
+        db.execute(
+            "insert into t_json(rowid, f, i) values (1, '[1 2]', vec_int8('[1,2]'))"
+        )
+    with _raises("JSON array parsing error: unexpected characters after ']'"):
+        db.execute(
+            "insert into t_json(rowid, f, i) values (1, '[1,2]', vec_int8('[1,2]]'))"
+        )
+    db.execute("insert into t_json(rowid, f, i) values (1, '[1,2]', vec_int8('[1,2]'))")
+    with _raises(
+        'Updated vector for the "f" column is invalid: JSON array parsing error: missing closing'
+    ):
+        db.execute("update t_json set f = '[3,4' where rowid = 1")
+    with _raises('Query vector on the "f" column is invalid: JSON parsing error'):
+        db.execute(
+            "select rowid from t_json where f match '[1,,2]' and k = 1"
+        ).fetchall()
+    assert execute_all(
+        db, "select vec_to_json(f) as f, vec_to_json(i) as i from t_json"
+    ) == [{"f": "[1.000000,2.000000]", "i": "[1,2]"}]
+    db.execute("drop table t_json")
+    db.commit()
 
 
 def test_vec_int8():
@@ -1029,12 +1115,22 @@ def test_vec_to_json():
     assert vec_to_json(b"\x0f", input="vec_bit(?)") == "[1,1,1,1,0,0,0,0]"
 
 
-@pytest.mark.skip(reason="TODO")
 def test_vec_quantize_int8():
-    vec_quantize_int8 = lambda *args: db.execute(
-        "select vec_quantize_int8()", args
+    vec_quantize_int8 = lambda v: db.execute(
+        "select vec_to_json(vec_quantize_int8(vec_f32(?), 'unit'))", [v]
     ).fetchone()[0]
-    assert vec_quantize_int8() == 111
+    # the ends of the unit range map onto the ends of the int8 range
+    assert vec_quantize_int8("[-1.0, 1.0]") == "[-128,127]"
+    # values round to the nearest step instead of truncating toward zero
+    # (https://github.com/asg017/sqlite-vec/pull/374)
+    assert vec_quantize_int8("[0.0, 0.99, 0.2, 0.3, -0.2]") == "[0,126,25,38,-26]"
+    # out of range values are clamped
+    assert vec_quantize_int8("[-2.0, 2.0, 1e30, -1e30]") == "[-128,127,127,-128]"
+    # every step is reachable, and each one's centre maps back to itself
+    centres = [(k + 128) / 127.5 - 1 for k in range(-128, 128)]
+    assert json.loads(vec_quantize_int8(json.dumps(centres))) == list(range(-128, 128))
+    with _raises("2nd argument to vec_quantize_int8() must be 'unit'."):
+        db.execute("select vec_quantize_int8('[1]', 'other')").fetchone()
 
 
 def test_vec_quantize_binary():
@@ -1619,7 +1715,7 @@ def test_vec0_updates():
         {
             "rowid": 2,
             "aaa": _f32([-0.2, 0.2, 0.2, 0.2, 0.2, 0.2, -0.2, 0.2]),
-            "bbb": _int8([-26, 24, 24, 24, 24, 24, -26, 24]),
+            "bbb": _int8([-26, 25, 25, 25, 25, 25, -26, 25]),
             "ccc": bitmap("10111110"),
         },
         {
@@ -1627,14 +1723,14 @@ def test_vec0_updates():
             "aaa": _f32([0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3]),
             "bbb": _int8(
                 [
-                    37,
-                    37,
-                    37,
-                    37,
-                    37,
-                    37,
-                    37,
-                    37,
+                    38,
+                    38,
+                    38,
+                    38,
+                    38,
+                    38,
+                    38,
+                    38,
                 ]
             ),
             "ccc": bitmap("11111111"),
@@ -1652,7 +1748,7 @@ def test_vec0_updates():
         {
             "rowid": 2,
             "aaa": _f32([-0.2, 0.2, 0.2, 0.2, 0.2, 0.2, -0.2, 0.2]),
-            "bbb": _int8([-26, 24, 24, 24, 24, 24, -26, 24]),
+            "bbb": _int8([-26, 25, 25, 25, 25, 25, -26, 25]),
             "ccc": bitmap("10111110"),
         },
         {
@@ -1660,14 +1756,14 @@ def test_vec0_updates():
             "aaa": _f32([0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3]),
             "bbb": _int8(
                 [
-                    37,
-                    37,
-                    37,
-                    37,
-                    37,
-                    37,
-                    37,
-                    37,
+                    38,
+                    38,
+                    38,
+                    38,
+                    38,
+                    38,
+                    38,
+                    38,
                 ]
             ),
             "ccc": bitmap("11111111"),
