@@ -7,7 +7,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 > [!NOTE]
 > This is a community fork of [`asg017/sqlite-vec`](https://github.com/asg017/sqlite-vec) created to merge pending upstream PRs and provide continued support while the original author is unavailable.
 
-`sqlite-vec` is a lightweight, fast vector search SQLite extension written in pure C with no dependencies. It's a pre-v1 project (current: v0.2.9-alpha) that provides vector similarity search capabilities for SQLite databases across all platforms where SQLite runs.
+`sqlite-vec` is a lightweight, fast vector search SQLite extension written in pure C with no dependencies. It's a pre-v1 project (current: v0.2.10-alpha) that provides vector similarity search capabilities for SQLite databases across all platforms where SQLite runs.
 
 Key features:
 - Supports float, int8, and binary vector types via `vec0` virtual tables
@@ -185,11 +185,13 @@ Built with VitePress (Vue-based static site generator):
 1. Update `VERSION` file (format: `X.Y.Z` or `X.Y.Z-alpha.N`)
 2. Update `CHANGELOG.md` with changes
 3. Commit changes with descriptive message
-4. Create and push git tag:
+4. Create and push the release tag and the Go module tag, both on the release commit:
    ```bash
    git tag v0.X.Y-alpha
-   git push origin v0.X.Y-alpha
+   git tag bindings/go/cgo/v0.X.Y-alpha
+   git push origin v0.X.Y-alpha bindings/go/cgo/v0.X.Y-alpha
    ```
+   The Go binding is a module in a subdirectory, so `go get github.com/vlasky/sqlite-vec/bindings/go/cgo@v0.X.Y-alpha` resolves only the prefixed tag; v0.2.8-alpha and v0.2.9-alpha shipped without one and had it added later.
 
 **Note:** This fork does not have CI/CD publishing to package registries (PyPI, npm, crates.io, RubyGems).
 Users install directly from GitHub using version tags.
@@ -244,6 +246,7 @@ Code uses preprocessor directives to select implementations. Distance calculatio
 - Vector format: JSON arrays `'[1,2,3]'` or raw bytes via helper functions
 
 **Fork-specific notes:**
+- Version v0.2.10-alpha includes: `vec_add()`/`vec_sub()` raise an error on int8 or float32 overflow (upstream #363, after PR #366), float columns reject NaN and Inf in raw blobs again (a v0.2.9 regression from the #361 fix), malformed JSON vectors rejected (upstream PR #384), `vec_quantize_int8()` rounds to the nearest step (upstream PR #374), runnable metadata docs example (PR #369); Go module tags for v0.2.8 and v0.2.9, `vendor.sh` without `unzip`, nightly fuzzing with a carried corpus
 - Version v0.2.9-alpha includes: fixes for open upstream bug reports found to apply to the fork: ghost rows after a failed INSERT (upstream #333), partition key `in (...)` lists handled in one KNN pass (#142), UPDATE on partition-keyed tables with any WHERE clause (#261), UPDATE and DELETE driven by a KNN query, `UPDATE ... SET rowid` refused instead of ignored (#332), L2 at extreme float32 magnitudes (#334, #335), raw int8 and bit vectors accepted by their columns (#361), BOOLEAN range check; upstream PRs ported: vec_each bit order (#323), 64-bit int8 L1 (#365), exact vector type names (#310), double-quoted column names (#296, issue #170); runtime AVX dispatch (#302, after PR #307) so one x86_64 binary is safe on any x86-64 CPU and Linux, Windows, Rust and Go builds get AVX; `make cli` optimised, FreeBSD-safe header recipe, CI builds a 64-bit linux-aarch64 artifact and 16KB-aligned Android libraries with NDK 29, SPDX licence identifiers, npm installs on Termux. Works around a SQLite 3.53.0/3.53.1 bug (`sqlite3_value_numeric_type()` on a duplicated value) by converting IN-list values before copying them
 - Version v0.2.8-alpha includes: KNN filters that keep exactly the rows SQLite keeps, with typed columns, affinity, collations and UTF-16 ordering (#12), KNN arguments from a joined table (#14), NEON cosine kernels (#20) and NEON on Linux arm64 (#21), full scans through one blob handle per chunk (#17), a heap for each chunk's k nearest (#18), binary search for integer `in (...)` lists (#10), MMR running maximum (#11), skipping chunks the filters empty (#13), `rowid in (...)` fix for far-apart rowids (#9), DELETE validity fixes (#25, #26), static blob heap overflow and leak fixes (#19), GNU ld link order for `make cli` (#22), MSVC static header and `SQLITE_CORE` warning fixes (#24, #23); all from MayCXC
 - Version v0.2.7-alpha includes: cosine distance and `vec_normalize` fix for very small and very large float32 vectors (upstream #324), `xShadowName` now reports `vector_chunksNN` tables (partial, see "Identifying shadow tables" in ARCHITECTURE.md, upstream #320), `NPY_MAGIC` initialiser fix for newer GCC/Clang and C++ (upstream #321)
