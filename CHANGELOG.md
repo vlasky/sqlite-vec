@@ -2,6 +2,16 @@
 
 All notable changes to this community fork will be documented in this file.
 
+## [Unreleased]
+
+### Performance
+
+- **int8 L2 and cosine distances use the ARM dot-product instructions** (after upstream PR [#377](https://github.com/asg017/sqlite-vec/pull/377) by jasontitus) - on arm64 CPUs with SDOT/UDOT (ARMv8.2 dot product: Apple M1 and later, Neoverse N1/N2/V1 such as AWS Graviton2 and later, Cortex-A76 and later such as the Raspberry Pi 5) the kernels add four products per instruction. On an M1 Pro they run 4.1 to 4.6 times faster for L2 and about 3.5 times for cosine, and KNN queries on a 100,000-row `int8[768]` table 1.3 to 1.4 times faster. macOS and iOS simulator builds on Apple silicon always use them, and a generic Linux arm64 build checks the CPU at run time, so one binary still runs where the instructions are missing; the run-time check needs GCC 8 or later or Clang 16 or later, and older compilers keep the plain NEON kernels. iOS device builds (whose default target predates the instructions), Windows on ARM and the BSDs also keep the plain NEON kernels. Results are bit-for-bit the same
+
+### Fixed
+
+- **int8 L2 and cosine distances are exact in every build** - the scalar kernels, used on x86, on any CPU for short vectors, and with `OMIT_SIMD`, added up in float32 and drifted once a sum passed 2^24: at 4,095 dimensions an L2 distance of 6645.27 came out as 6645.18 and two opposite vectors were 2.000023 apart instead of 2. They now sum exactly in 64-bit integers, as the NEON kernels already did, so x86 and ARM builds give the same distances
+
 ## [0.2.10-alpha] - 2026-12-17
 
 Input validation fixes, one of them for a regression in v0.2.9-alpha, from open upstream bug reports and PRs checked against this fork.

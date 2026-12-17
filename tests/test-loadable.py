@@ -4,7 +4,8 @@ import re
 from typing import List
 import sqlite3
 import unittest
-from random import random
+from random import random, Random
+import math
 import struct
 import inspect
 import pytest
@@ -3215,6 +3216,73 @@ def test_vec0_update_rowid_refused():
     db.execute("update t_pk set id = 2, a = '[3]' where id = 2")
     assert execute_all(db, "select rowid, vec_to_json(a) as a from t_rowid") == [{"rowid": 2, "a": "[3.000000]"}]
     assert execute_all(db, "select id, vec_to_json(a) as a from t_pk") == [{"id": 2, "a": "[3.000000]"}]
+
+
+
+def _f32_round(x):
+    return struct.unpack("f", struct.pack("f", x))[0]
+
+
+# Lengths around the SIMD block sizes (8, 16, 32, 64) and the 4096-element
+# strips the dot-product kernels sum in 32-bit lanes.
+INT8_KERNEL_LENGTHS = [
+    1,
+    7,
+    8,
+    15,
+    16,
+    17,
+    31,
+    32,
+    33,
+    63,
+    64,
+    65,
+    100,
+    4095,
+    4096,
+    4097,
+    8192 + 48 + 5,
+]
+
+
+def _int8_kernel_inputs():
+    rng = Random(1234)
+    for n in INT8_KERNEL_LENGTHS:
+        yield n, [rng.randint(-128, 127) for _ in range(n)], [
+            rng.randint(-128, 127) for _ in range(n)
+        ]
+        yield n, [-128] * n, [127] * n  # largest differences
+        yield n, [-128] * n, [-128] * n  # largest squares and products
+        yield n, [127] * n, [-128] * n  # most negative products
+
+
+def test_vec_distance_l2_int8_exact():
+    # every kernel (scalar, NEON, NEON dot-product) sums the squares exactly
+    for n, a, b in _int8_kernel_inputs():
+        expected = _f32_round(math.sqrt(sum((x - y) ** 2 for x, y in zip(a, b))))
+        got = db.execute(
+            "select vec_distance_l2(vec_int8(?), vec_int8(?))", [_int8(a), _int8(b)]
+        ).fetchone()[0]
+        assert got == expected, (n, a[:4], b[:4])
+
+
+def test_vec_distance_cosine_int8_exact():
+    # every kernel (scalar, NEON, NEON dot-product) sums the products exactly
+    # and finishes in double from the sums rounded to float32
+    for n, a, b in _int8_kernel_inputs():
+        dot = sum(x * y for x, y in zip(a, b))
+        a_mag = sum(x * x for x in a)
+        b_mag = sum(y * y for y in b)
+        expected = _f32_round(
+            1
+            - _f32_round(dot)
+            / (math.sqrt(_f32_round(a_mag)) * math.sqrt(_f32_round(b_mag)))
+        )
+        got = db.execute(
+            "select vec_distance_cosine(vec_int8(?), vec_int8(?))", [_int8(a), _int8(b)]
+        ).fetchone()[0]
+        assert got == expected, (n, a[:4], b[:4])
 
 
 def test_vec_distance_l2_extreme_magnitudes():

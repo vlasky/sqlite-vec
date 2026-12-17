@@ -278,6 +278,45 @@ static f32 l2_sqr_float_avx(const void *pVect1v, const void *pVect2v,
 #ifdef SQLITE_VEC_ENABLE_NEON
 #include <arm_neon.h>
 
+// The int8 L2 and cosine kernels have versions using the ARMv8.2 dot-product
+// instructions (SDOT/UDOT, "dotprod"), optional before ARMv8.4. When the
+// target has them (macOS and the iOS simulator on Apple silicon, or a
+// -march/-mcpu that includes them) they are used directly. A generic Linux
+// arm64 build compiles only those kernels for them, through a target
+// attribute, and uses them when the kernel reports the feature, so the same
+// binary still runs on CPUs without it. That needs GCC 8 or later, or Clang
+// 16 or later: older Clang declares the intrinsics only when the whole build
+// targets the feature. Elsewhere (iOS devices, whose default target predates
+// the feature, Windows, the BSDs, Android) the plain NEON kernels are used.
+#if defined(__ARM_FEATURE_DOTPROD)
+#define SQLITE_VEC_NEON_DOTPROD 1
+#define VEC_TARGET_DOTPROD
+#define VEC_CPU_SUPPORTS_DOTPROD() 1
+#elif defined(__linux__) && defined(__GNUC__) && !defined(__ANDROID__) &&      \
+    ((defined(__clang__) && __clang_major__ >= 16) ||                          \
+     (!defined(__clang__) && __GNUC__ >= 8))
+#include <sys/auxv.h>
+#ifndef HWCAP_ASIMDDP
+#define HWCAP_ASIMDDP (1 << 20)
+#endif
+#define SQLITE_VEC_NEON_DOTPROD 1
+// GCC wants the leading '+'; Clang accepts it too.
+#define VEC_TARGET_DOTPROD __attribute__((target("+dotprod")))
+// The answer is kept: musl's getauxval() walks the auxiliary vector, though
+// glibc's reads a saved copy. Threads may race to fill it in, but they all
+// store the same value.
+static int vec_cpu_has_dotprod = -1;
+static int vec_cpu_supports_dotprod(void) {
+  int value = __atomic_load_n(&vec_cpu_has_dotprod, __ATOMIC_RELAXED);
+  if (value < 0) {
+    value = (getauxval(AT_HWCAP) & HWCAP_ASIMDDP) != 0;
+    __atomic_store_n(&vec_cpu_has_dotprod, value, __ATOMIC_RELAXED);
+  }
+  return value;
+}
+#define VEC_CPU_SUPPORTS_DOTPROD() vec_cpu_supports_dotprod()
+#endif
+
 #define PORTABLE_ALIGN32 __attribute__((aligned(32)))
 
 // thx https://github.com/nmslib/hnswlib/pull/299/files
@@ -710,6 +749,128 @@ static f32 cosine_int8_neon(const void *pA, const void *pB, const void *pD) {
 
   return 1 - ((f32)dot / (sqrt((f32)aMag) * sqrt((f32)bMag)));
 }
+
+#ifdef SQLITE_VEC_NEON_DOTPROD
+// The dot-product kernels below sum 32-bit lanes over at most this many
+// bytes before adding them into 64-bit totals, so the lanes cannot wrap. In
+// l2_sqr_int8_neon_dotprod a strip of 4080 to 4095 bytes gives acc0 the most:
+// 63 UDOTs in the 64-byte loop and 3 in the 16-byte one, each adding 4 squares
+// of at most 255 (17,166,600 in all). In cosine_int8_neon_dotprod a lane gets
+// at most 4096 / 32 SDOTs of 4 products of magnitude at most 16,384
+// (8,388,608). Both are far below 2^31.
+#define VEC_DOTPROD_STRIP 4096
+
+// After asg017/sqlite-vec PR #377: |a - b| fits an unsigned byte (0 to 255),
+// and UDOT of that difference with itself adds four of its squares into each
+// 32-bit lane. The sum is exact, so the result equals l2_sqr_int8_neon's.
+VEC_TARGET_DOTPROD
+static f32 l2_sqr_int8_neon_dotprod(const void *pVect1v, const void *pVect2v,
+                                    const void *qty_ptr) {
+  const i8 *a = (const i8 *)pVect1v;
+  const i8 *b = (const i8 *)pVect2v;
+  size_t qty = *((const size_t *)qty_ptr);
+  const i8 *end = a + qty;
+  u64 sum = 0;
+
+  while ((size_t)(end - a) >= 16) {
+    size_t remaining = (size_t)(end - a);
+    const i8 *stripEnd =
+        a + (remaining > VEC_DOTPROD_STRIP ? VEC_DOTPROD_STRIP : remaining);
+    uint32x4_t acc0 = vdupq_n_u32(0), acc1 = vdupq_n_u32(0);
+    uint32x4_t acc2 = vdupq_n_u32(0), acc3 = vdupq_n_u32(0);
+    while ((size_t)(stripEnd - a) >= 64) {
+      uint8x16_t d0 = vreinterpretq_u8_s8(vabdq_s8(vld1q_s8(a), vld1q_s8(b)));
+      uint8x16_t d1 =
+          vreinterpretq_u8_s8(vabdq_s8(vld1q_s8(a + 16), vld1q_s8(b + 16)));
+      uint8x16_t d2 =
+          vreinterpretq_u8_s8(vabdq_s8(vld1q_s8(a + 32), vld1q_s8(b + 32)));
+      uint8x16_t d3 =
+          vreinterpretq_u8_s8(vabdq_s8(vld1q_s8(a + 48), vld1q_s8(b + 48)));
+      acc0 = vdotq_u32(acc0, d0, d0);
+      acc1 = vdotq_u32(acc1, d1, d1);
+      acc2 = vdotq_u32(acc2, d2, d2);
+      acc3 = vdotq_u32(acc3, d3, d3);
+      a += 64;
+      b += 64;
+    }
+    while ((size_t)(stripEnd - a) >= 16) {
+      uint8x16_t d0 = vreinterpretq_u8_s8(vabdq_s8(vld1q_s8(a), vld1q_s8(b)));
+      acc0 = vdotq_u32(acc0, d0, d0);
+      a += 16;
+      b += 16;
+    }
+    sum += (u64)vaddlvq_u32(acc0) + (u64)vaddlvq_u32(acc1) +
+           (u64)vaddlvq_u32(acc2) + (u64)vaddlvq_u32(acc3);
+  }
+  // 8 to 15 elements left: one 8-wide step, as l2_sqr_int8_neon takes, so
+  // short vectors are not slower than with it. 255^2 fits 16 bits.
+  if ((size_t)(end - a) >= 8) {
+    uint8x8_t d0 = vreinterpret_u8_s8(vabd_s8(vld1_s8(a), vld1_s8(b)));
+    sum += vaddlvq_u16(vmull_u8(d0, d0));
+    a += 8;
+    b += 8;
+  }
+  while (a < end) {
+    i32 diff = (i32)*a - (i32)*b;
+    sum += (u64)(diff * diff);
+    a++;
+    b++;
+  }
+  return sqrt((double)sum);
+}
+
+// After asg017/sqlite-vec PR #377: SDOT adds four int8 products into each
+// 32-bit lane. The sums are exact, so the result equals cosine_int8_neon's.
+VEC_TARGET_DOTPROD
+static f32 cosine_int8_neon_dotprod(const void *pA, const void *pB,
+                                    const void *pD) {
+  const i8 *a = (const i8 *)pA;
+  const i8 *b = (const i8 *)pB;
+  size_t d = *((const size_t *)pD);
+  const i8 *end = a + d;
+  i64 dot = 0, aMag = 0, bMag = 0;
+
+  while ((size_t)(end - a) >= 16) {
+    size_t remaining = (size_t)(end - a);
+    const i8 *stripEnd =
+        a + (remaining > VEC_DOTPROD_STRIP ? VEC_DOTPROD_STRIP : remaining);
+    int32x4_t dot0 = vdupq_n_s32(0), dot1 = vdupq_n_s32(0);
+    int32x4_t aMag0 = vdupq_n_s32(0), aMag1 = vdupq_n_s32(0);
+    int32x4_t bMag0 = vdupq_n_s32(0), bMag1 = vdupq_n_s32(0);
+    while ((size_t)(stripEnd - a) >= 32) {
+      int8x16_t va0 = vld1q_s8(a), vb0 = vld1q_s8(b);
+      int8x16_t va1 = vld1q_s8(a + 16), vb1 = vld1q_s8(b + 16);
+      dot0 = vdotq_s32(dot0, va0, vb0);
+      aMag0 = vdotq_s32(aMag0, va0, va0);
+      bMag0 = vdotq_s32(bMag0, vb0, vb0);
+      dot1 = vdotq_s32(dot1, va1, vb1);
+      aMag1 = vdotq_s32(aMag1, va1, va1);
+      bMag1 = vdotq_s32(bMag1, vb1, vb1);
+      a += 32;
+      b += 32;
+    }
+    while ((size_t)(stripEnd - a) >= 16) {
+      int8x16_t va0 = vld1q_s8(a), vb0 = vld1q_s8(b);
+      dot0 = vdotq_s32(dot0, va0, vb0);
+      aMag0 = vdotq_s32(aMag0, va0, va0);
+      bMag0 = vdotq_s32(bMag0, vb0, vb0);
+      a += 16;
+      b += 16;
+    }
+    dot += (i64)vaddlvq_s32(dot0) + (i64)vaddlvq_s32(dot1);
+    aMag += (i64)vaddlvq_s32(aMag0) + (i64)vaddlvq_s32(aMag1);
+    bMag += (i64)vaddlvq_s32(bMag0) + (i64)vaddlvq_s32(bMag1);
+  }
+  while (a < end) {
+    dot += (i32)*a * (i32)*b;
+    aMag += (i32)*a * (i32)*a;
+    bMag += (i32)*b * (i32)*b;
+    a++;
+    b++;
+  }
+  return 1 - ((f32)dot / (sqrt((f32)aMag) * sqrt((f32)bMag)));
+}
+#endif
 #endif
 
 static f32 l2_sqr_float(const void *pVect1v, const void *pVect2v,
@@ -733,14 +894,16 @@ static f32 l2_sqr_int8(const void *pA, const void *pB, const void *pD) {
   i8 *b = (i8 *)pB;
   size_t d = *((size_t *)pD);
 
-  f32 res = 0;
+  // Summed exactly, as the NEON kernels do: a float32 sum loses precision
+  // once it passes 2^24, which a few hundred large differences reach.
+  i64 res = 0;
   for (size_t i = 0; i < d; i++) {
-    f32 t = *a - *b;
+    i32 t = (i32)*a - (i32)*b;
     a++;
     b++;
     res += t * t;
   }
-  return sqrt(res);
+  return sqrt((double)res);
 }
 
 // Sums the squared differences in double, for the rare inputs where the f32
@@ -791,6 +954,11 @@ static f32 distance_l2_sqr_float(const void *a, const void *b, const void *d) {
 
 static f32 distance_l2_sqr_int8(const void *a, const void *b, const void *d) {
 #ifdef SQLITE_VEC_ENABLE_NEON
+#ifdef SQLITE_VEC_NEON_DOTPROD
+  if ((*(const size_t *)d) > 15 && VEC_CPU_SUPPORTS_DOTPROD()) {
+    return l2_sqr_int8_neon_dotprod(a, b, d);
+  }
+#endif
   if ((*(const size_t *)d) > 7) {
     return l2_sqr_int8_neon(a, b, d);
   }
@@ -955,6 +1123,11 @@ static f32 distance_cosine_int8(const void *pA, const void *pB,
                                 const void *pD) {
 #ifdef SQLITE_VEC_ENABLE_NEON
   if ((*(const size_t *)pD) > 15) {
+#ifdef SQLITE_VEC_NEON_DOTPROD
+    if (VEC_CPU_SUPPORTS_DOTPROD()) {
+      return cosine_int8_neon_dotprod(pA, pB, pD);
+    }
+#endif
     return cosine_int8_neon(pA, pB, pD);
   }
 #endif
@@ -962,17 +1135,19 @@ static f32 distance_cosine_int8(const void *pA, const void *pB,
   i8 *b = (i8 *)pB;
   size_t d = *((size_t *)pD);
 
-  f32 dot = 0;
-  f32 aMag = 0;
-  f32 bMag = 0;
+  // Summed exactly and finished as the NEON kernels finish, so every build
+  // gives the same distance: float32 sums lose precision past 2^24.
+  i64 dot = 0;
+  i64 aMag = 0;
+  i64 bMag = 0;
   for (size_t i = 0; i < d; i++) {
-    dot += *a * *b;
-    aMag += *a * *a;
-    bMag += *b * *b;
+    dot += (i32)*a * (i32)*b;
+    aMag += (i32)*a * (i32)*a;
+    bMag += (i32)*b * (i32)*b;
     a++;
     b++;
   }
-  return 1 - (dot / (sqrt(aMag) * sqrt(bMag)));
+  return 1 - ((f32)dot / (sqrt((f32)aMag) * sqrt((f32)bMag)));
 }
 
 /**
