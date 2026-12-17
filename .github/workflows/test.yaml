@@ -3,6 +3,9 @@ on:
   push:
     branches:
       - main
+  # Run by hand to test a branch before it is merged:
+  #   gh workflow run test.yaml --ref <branch>
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
